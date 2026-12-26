@@ -1,0 +1,31 @@
+spring:
+  application:
+    name: flash-deal-api
+
+  datasource:
+    url: jdbc:mysql://localhost:3307/flash_deal?serverTimezone=Asia/Seoul&characterEncoding=UTF-8
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    #비관적 락 대기 시 커넥션 풀(10개) 고갈 현상을 관찰하는 기준점
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 5000
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+        default_batch_fetch_size: 100
+
+  data:
+    redis:
+      host: localhost
+      port: 6380
+
+logging:
+  level:
+    org.hibernate.SQL: debug
