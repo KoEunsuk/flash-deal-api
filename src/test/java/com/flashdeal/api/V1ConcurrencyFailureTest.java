@@ -1,0 +1,252 @@
+package com.flashdeal.api;
+
+import com.flashdeal.api.domain.Coupon;
+import com.flashdeal.api.domain.Product;
+import com.flashdeal.api.dto.OrderCreateRequest;
+import com.flashdeal.api.repository.CouponRepository;
+import com.flashdeal.api.repository.OrderRepository;
+import com.flashdeal.api.repository.ProductRepository;
+import com.flashdeal.api.repository.UserCouponRepository;
+import com.flashdeal.api.service.CouponService;
+import com.flashdeal.api.service.OrderService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.test.context.TestPropertySource;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+@SpringBootTest
+@TestPropertySource(properties = {
+        "spring.jpa.show-sql=false",
+        "logging.level.org.hibernate.SQL=OFF"
+})
+class V1ConcurrencyFailureTest {
+
+    @Autowired private CouponService couponService;
+    @Autowired private OrderService orderService;
+    @Autowired private CouponRepository couponRepository;
+    @Autowired private UserCouponRepository userCouponRepository;
+    @Autowired private ProductRepository productRepository;
+    @Autowired private OrderRepository orderRepository;
+
+    @AfterEach
+    void tearDown() {
+        orderRepository.deleteAllInBatch();
+        userCouponRepository.deleteAllInBatch();
+        productRepository.deleteAllInBatch();
+        couponRepository.deleteAllInBatch();
+    }
+
+    @Test
+    @DisplayName("[v1] 선착순 쿠폰 30매에 100명 동시 요청 시 초과 발급·갱신 손실·데드락 재현")
+    void reproduceCouponRaceCondition() throws InterruptedException {
+        int totalQuantity = 30;
+        int requestUsers = 100;
+        int threadPoolSize = 32;
+        Coupon coupon = couponRepository.save(new Coupon("선착순 5,000원 할인", totalQuantity, 5000));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+        CountDownLatch ready = new CountDownLatch(threadPoolSize);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(requestUsers);
+
+        AtomicInteger success = new AtomicInteger();
+        AtomicInteger businessFail = new AtomicInteger();
+        AtomicInteger deadlockOrLockFail = new AtomicInteger();
+        AtomicInteger otherFail = new AtomicInteger();
+        AtomicReference<String> sampleOtherError = new AtomicReference<>();
+
+        long elapsedMs;
+        try {
+            long startedAt = System.nanoTime();
+            for (int i = 1; i <= requestUsers; i++) {
+                long userId = i;
+                executor.submit(() -> {
+                    try {
+                        ready.countDown();
+                        start.await();
+                        couponService.issueCoupon(coupon.getId(), userId, "v1");
+                        success.incrementAndGet();
+                    } catch (IllegalStateException e) {
+                        businessFail.incrementAndGet();
+                    } catch (CannotAcquireLockException e) {
+                        deadlockOrLockFail.incrementAndGet();
+                    } catch (Exception e) {
+                        otherFail.incrementAndGet();
+                        sampleOtherError.compareAndSet(null, e.getClass().getSimpleName() + ": " + e.getMessage());
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+
+            ready.await();
+            start.countDown();
+            if (!done.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("30초 내에 쿠폰 동시성 테스트가 완료되지 않았습니다.");
+            }
+            elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+        } finally {
+            executor.shutdown();
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        }
+
+        Coupon updated = couponRepository.findById(coupon.getId()).orElseThrow();
+        long actualUserCoupons = userCouponRepository.countByCouponId(coupon.getId());
+
+        System.out.println("================ [v1 쿠폰 동시 발급 결과] ================");
+        System.out.printf("목표 발급 수량      : %d매 (동시 요청 %d명, 소요 %d ms)%n", totalQuantity, requestUsers, elapsedMs);
+        System.out.printf("요청 성공 / 소진거절 : %d건 / %d건%n", success.get(), businessFail.get());
+        System.out.printf("데드락·락 예외 / 기타: %d건 / %d건%n", deadlockOrLockFail.get(), otherFail.get());
+        if (sampleOtherError.get() != null) {
+            System.out.printf("기타 예외 샘플      : %s%n", sampleOtherError.get());
+        }
+        System.out.printf("coupons.issued_qty  : %d%n", updated.getIssuedQuantity());
+        System.out.printf("user_coupons 실제 행: %d%n", actualUserCoupons);
+        System.out.println("=========================================================");
+    }
+
+    @Test
+    @DisplayName("[v1] 상품 재고 30개에 100명 동시 주문 시 초과 주문·재고 갱신 손실 재현")
+    void reproduceOrderStockRaceCondition() throws InterruptedException {
+        int initialStock = 30;
+        int requestUsers = 100;
+        int threadPoolSize = 32;
+        Product product = productRepository.save(new Product("한정판 키보드", 100_000, initialStock));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+        CountDownLatch ready = new CountDownLatch(threadPoolSize);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(requestUsers);
+
+        AtomicInteger success = new AtomicInteger();
+        AtomicInteger businessFail = new AtomicInteger();
+        AtomicInteger deadlockOrLockFail = new AtomicInteger();
+        AtomicInteger otherFail = new AtomicInteger();
+        AtomicReference<String> sampleOtherError = new AtomicReference<>();
+
+        long elapsedMs;
+        try {
+            long startedAt = System.nanoTime();
+            for (int i = 1; i <= requestUsers; i++) {
+                long userId = i;
+                executor.submit(() -> {
+                    try {
+                        ready.countDown();
+                        start.await();
+                        orderService.createOrder(new OrderCreateRequest(userId, product.getId(), null, 1), "v1");
+                        success.incrementAndGet();
+                    } catch (IllegalStateException e) {
+                        businessFail.incrementAndGet();
+                    } catch (CannotAcquireLockException e) {
+                        deadlockOrLockFail.incrementAndGet();
+                    } catch (Exception e) {
+                        otherFail.incrementAndGet();
+                        sampleOtherError.compareAndSet(null, e.getClass().getSimpleName() + ": " + e.getMessage());
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+
+            ready.await();
+            start.countDown();
+            if (!done.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("30초 내에 주문 동시성 테스트가 완료되지 않았습니다.");
+            }
+            elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+        } finally {
+            executor.shutdown();
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        }
+
+        Product updated = productRepository.findById(product.getId()).orElseThrow();
+        long actualOrders = orderRepository.countByProductId(product.getId());
+
+        System.out.println("================ [v1 상품 동시 주문 결과] ================");
+        System.out.printf("초기 재고 수량      : %d개 (동시 요청 %d명, 소요 %d ms)%n", initialStock, requestUsers, elapsedMs);
+        System.out.printf("요청 성공 / 재고부족 : %d건 / %d건%n", success.get(), businessFail.get());
+        System.out.printf("데드락·락 예외 / 기타: %d건 / %d건%n", deadlockOrLockFail.get(), otherFail.get());
+        if (sampleOtherError.get() != null) {
+            System.out.printf("기타 예외 샘플      : %s%n", sampleOtherError.get());
+        }
+        System.out.printf("products 남은 재고  : %d%n", updated.getStockQuantity());
+        System.out.printf("orders 실제 주문 행 : %d%n", actualOrders);
+        System.out.println("=========================================================");
+    }
+
+    @Test
+    @DisplayName("[v1] 동일 유저 10회 동시 쿠폰 발급 시 DB UNIQUE 제약조건 방어 확인")
+    void verifyUniqueConstraintForDuplicateUser() throws InterruptedException {
+        Coupon coupon = couponRepository.save(new Coupon("1인 1매 테스트 쿠폰", 100, 3000));
+        int concurrentRequests = 10;
+
+        ExecutorService executor = Executors.newFixedThreadPool(concurrentRequests);
+        CountDownLatch ready = new CountDownLatch(concurrentRequests);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(concurrentRequests);
+
+        AtomicInteger success = new AtomicInteger();
+        AtomicInteger duplicateBlockedByApp = new AtomicInteger();
+        AtomicInteger duplicateBlockedByDb = new AtomicInteger();
+        AtomicInteger otherFail = new AtomicInteger();
+        AtomicReference<String> sampleOtherError = new AtomicReference<>();
+
+        try {
+            for (int i = 0; i < concurrentRequests; i++) {
+                executor.submit(() -> {
+                    try {
+                        ready.countDown();
+                        start.await();
+                        couponService.issueCoupon(coupon.getId(), 1L, "v1");
+                        success.incrementAndGet();
+                    } catch (IllegalStateException e) {
+                        duplicateBlockedByApp.incrementAndGet();
+                    } catch (DataIntegrityViolationException e) {
+                        duplicateBlockedByDb.incrementAndGet();
+                    } catch (Exception e) {
+                        otherFail.incrementAndGet();
+                        sampleOtherError.compareAndSet(null, e.getClass().getSimpleName() + ": " + e.getMessage());
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+
+            ready.await();
+            start.countDown();
+            if (!done.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("30초 내에 중복 발급 테스트가 완료되지 않았습니다.");
+            }
+        } finally {
+            executor.shutdown();
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        }
+
+        long actualUserCoupons = userCouponRepository.countByCouponId(coupon.getId());
+        System.out.println("============= [v1 동일 유저 중복 발급 방어] =============");
+        System.out.printf("성공: %d / 앱 체크 차단: %d / DB UNIQUE 차단: %d / 기타: %d%n",
+                success.get(), duplicateBlockedByApp.get(), duplicateBlockedByDb.get(), otherFail.get());
+        if (sampleOtherError.get() != null) {
+            System.out.printf("기타 예외 샘플: %s%n", sampleOtherError.get());
+        }
+        System.out.printf("user_coupons 최종 행 (기대값 1): %d%n", actualUserCoupons);
+        System.out.println("=========================================================");
+    }
+}
