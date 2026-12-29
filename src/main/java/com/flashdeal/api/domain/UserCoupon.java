@@ -39,6 +39,9 @@ public class UserCoupon {
 
     private LocalDateTime usedAt;
 
+    @Version
+    private Long version;
+
     public UserCoupon(Long userId, Coupon coupon) {
         this.userId = userId;
         this.coupon = coupon;

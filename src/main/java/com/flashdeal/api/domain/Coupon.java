@@ -29,8 +29,8 @@ public class Coupon {
     @Column(nullable = false)
     private int discountAmount;
 
-    // @Version // 2주차 v3(낙관적 락) 구현 시 활성화
-    // private Long version;
+     @Version // 2주차 v3(낙관적 락) 구현 시 활성화
+     private Long version;
 
     @Column(nullable = false, updatable = false)
     private LocalDateTime createdAt;

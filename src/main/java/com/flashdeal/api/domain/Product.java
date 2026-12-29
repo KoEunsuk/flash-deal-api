@@ -24,8 +24,8 @@ public class Product {
     @Column(nullable = false)
     private int stockQuantity;
 
-    // @Version // 2주차 v3(낙관적 락) 구현 시 활성화
-    // private Long version;
+     @Version // 2주차 v3(낙관적 락) 구현 시 활성화
+     private Long version;
 
     public Product(String name, int price, int stockQuantity) {
         if (price < 0 || stockQuantity < 0) {
