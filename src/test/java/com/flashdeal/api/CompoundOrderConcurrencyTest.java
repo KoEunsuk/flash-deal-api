@@ -112,7 +112,11 @@ class CompoundOrderConcurrencyTest {
         Product updatedA = productRepository.findById(productA.getId()).orElseThrow();
         Product updatedB = productRepository.findById(productB.getId()).orElseThrow();
         UserCoupon updatedUserCoupon = userCouponRepository.findById(userCouponId).orElseThrow();
-        long totalOrders = orderRepository.count();
+
+        // 변경 후 (이번 테스트 대상 상품 A·B의 주문 행만 집계)
+        long totalOrders = orderRepository.countByProductId(productA.getId())
+                + orderRepository.countByProductId(productB.getId());
+
         int totalRemainingStock = updatedA.getStockQuantity() + updatedB.getStockQuantity();
 
         System.out.printf("=========== [%s 동일 쿠폰 복합 경합 결과] ===========%n", strategy);
